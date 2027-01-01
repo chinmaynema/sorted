@@ -2283,7 +2283,7 @@ const MBOX=(u,k)=>`/* Sorted: connects this mailbox to the agent. Runs every 5 m
 const URL_ = '${u}', KEY_ = '${k}';
 function setup() {
   ScriptApp.getProjectTriggers().forEach(t => ScriptApp.deleteTrigger(t));
-  PropertiesService.getScriptProperties().setProperties({ since: String(Date.now()), seen: '[]' });
+  PropertiesService.getScriptProperties().setProperties({ since: String(Date.now()), seen: '[]', late: '[]' });
   ScriptApp.newTrigger('run').timeBased().everyMinutes(5).create();
   run();
 }
@@ -2324,7 +2324,10 @@ function run() {
       if (!from || from === me) continue;
       list.push([m, from]);
     }
-    list.sort((a, b) => a[0].getDate() - b[0].getDate());
+    /* replies to approval emails go first, and emails that must wait for Claude go last, so that they never hold up the others */
+    const late = JSON.parse(p.getProperty('late') || '[]'), rank = m => late.includes(m.getId()) ? 2 : /\\bap-[a-z0-9]{9,16}\\b/i.test(m.getPlainBody()) ? 0 : 1;
+    list.forEach(x => x.push(rank(x[0])));
+    list.sort((a, b) => a[2] - b[2] || a[0].getDate() - b[0].getDate());
     const batch = list.slice(0, 2).map(([m, from]) => {
       let size = 0; const files = m.getAttachments({ includeInlineImages: false }).filter(a => /pdf|jpe?g|png/i.test(a.getContentType()) && (size += a.getSize()) < 8e6).slice(0, 6);
       return { id: m.getId(), from, s: m.getSubject(), b: m.getPlainBody().slice(0, 20000), at: Utilities.formatDate(m.getDate(), 'Asia/Kolkata', 'yyyy-MM-dd'), ok: real(m, from), auto: /auto-(generated|replied)/i.test(m.getHeader('Auto-Submitted') || ''), files: files.map(a => ({ name: a.getName(), b64: Utilities.base64Encode(a.getBytes()) })) };
@@ -2337,7 +2340,8 @@ function run() {
       if (n % 288 === 3 && to) GmailApp.sendEmail(to, 'Sorted needs attention: the agent has stopped', 'Hi,\\n\\nThe agent in Sorted has not answered for 15 minutes, so emails are not read or sent, and reminders do not go out. Nothing is lost: it carries on from where it stopped.\\n\\nPlease ask whoever looks after Supabase to check it.\\n\\nWhat it said: ' + e.message);
       throw e;
     }
-    const later = r.later || [];
+    const later = r.later || [], here = list.map(x => x[0].getId());
+    p.setProperty('late', JSON.stringify(late.filter(i => here.includes(i) && !batch.some(x => x.id === i)).concat(later).slice(-200)));
     seen = seen.concat(batch.map(x => x.id).filter(i => !later.includes(i))).slice(-300); p.setProperty('seen', JSON.stringify(seen));
     p.setProperty('box', JSON.stringify(adm ? accounts(r) : { made: [], closed: [] }));
     const sent = [], failed = [], cache = CacheService.getScriptCache();
